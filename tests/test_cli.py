@@ -89,6 +89,33 @@ class TestBuildParser(unittest.TestCase):
         )
         self.assertTrue(args.drop_concentrated_planes)
 
+    def test_the_darkmap_is_opt_in(self):
+        """Off unless asked for; it replaces the supplied darkfield."""
+        args = cli.build_parser().parse_args(["/data/ch_405"])
+        self.assertFalse(args.darkmap_when_dark_matters)
+        self.assertEqual(args.darkmap_n_tiles, 12)
+        args = cli.build_parser().parse_args(
+            [
+                "/data/ch_405",
+                "--darkmap-when-dark-matters",
+                "--darkmap-n-tiles",
+                "6",
+            ]
+        )
+        self.assertTrue(args.darkmap_when_dark_matters)
+        self.assertEqual(args.darkmap_n_tiles, 6)
+
+    def test_rejects_an_unusable_darkmap_tile_count(self):
+        """Caught at parse time, not after the tile load."""
+        for value in ("0", "-2", "many"):
+            with self.subTest(value=value):
+                with open(os.devnull, "w") as devnull:
+                    with contextlib.redirect_stderr(devnull):
+                        with self.assertRaises(SystemExit):
+                            cli.build_parser().parse_args(
+                                ["/data", "--darkmap-n-tiles", value]
+                            )
+
     def test_rejects_an_unusable_percentile(self):
         """Caught at parse time, not after the fit."""
         for value in ("0", "100.5", "-1", "high"):
