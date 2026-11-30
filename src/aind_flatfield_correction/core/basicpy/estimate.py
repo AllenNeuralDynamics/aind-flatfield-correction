@@ -97,6 +97,42 @@ class FitResult(NamedTuple):
     reasons: list[str]
 
 
+class DarkfieldChoice(NamedTuple):
+    """
+    The darkfield a run goes on with, and the one it set aside.
+
+    Attributes
+    ----------
+    dark : np.ndarray or float
+        Darkfield in use, at its own resolution, or a scalar pedestal.
+    dark_plane : np.ndarray
+        ``dark`` matched to the stack's plane shape, ``(height, width)``.
+    fit_slices : np.ndarray
+        The stack minus ``dark_plane``, ``(n_planes, height, width)``.
+    pedestal : dict
+        Pedestal record of that subtraction.
+    scores : dict
+        Plane scores of ``fit_slices``.
+    checks : dict
+        Pre-fit checks of ``fit_slices``.
+    record : dict
+        What happened, written to the sidecar under ``"darkmap"``.
+    failed : np.ndarray, float or None
+        The darkfield that lost when one was rebuilt from the darkest
+        tiles: the supplied one when the rebuilt one passed its checks,
+        otherwise the rebuilt one.  None when nothing was rebuilt.
+    """
+
+    dark: np.ndarray | float
+    dark_plane: np.ndarray
+    fit_slices: np.ndarray
+    pedestal: dict[str, float]
+    scores: dict[str, np.ndarray]
+    checks: dict[str, Any]
+    record: dict[str, Any]
+    failed: np.ndarray | float | None
+
+
 def prefit_checks(
     fit_slices: np.ndarray,
     dark_plane: np.ndarray,
@@ -233,23 +269,22 @@ def replace_darkfield_if_needed(
     scores: dict[str, np.ndarray],
     checks: dict[str, Any],
     args: argparse.Namespace,
-) -> tuple[
-    np.ndarray | float,
-    np.ndarray,
-    np.ndarray,
-    dict[str, float],
-    dict[str, np.ndarray],
-    dict[str, Any],
-    dict[str, Any],
-]:
+) -> DarkfieldChoice:
     """
     Rebuild the darkfield from the darkest tiles when the darkfield matters.
 
     With ``--darkmap-when-dark-matters`` and ``checks["dark_matters"]``
-    the darkfield is rebuilt with :func:`darkmap.build_darkmap`, the stack
-    is dark-subtracted again and the pre-fit checks are run again, so that
-    every later step, the concentrated-signal plane filter included, sees
-    the new darkfield.  Otherwise everything is returned unchanged.
+    the darkfield is rebuilt with :func:`darkmap.build_darkmap`.  The
+    rebuilt darkfield passes when its own checks raise no warning (no
+    light in the dark planes, no tiles it over-subtracts).  When it
+    passes, it replaces the supplied darkfield: the stack is
+    dark-subtracted again and the pre-fit checks are run again, so that
+    every later step, the concentrated-signal plane filter included,
+    sees the new darkfield, and the supplied darkfield is set aside as
+    the failed one.  When it does not pass, the supplied darkfield is
+    kept and the rebuilt one is set aside as the failed one.  Without the
+    flag, or when the darkfield does not matter, everything is returned
+    unchanged.
 
     A supplied per-pixel darkfield, recorded dark frames included, is
     replaced as well when it matters.  Any error raised while building
@@ -279,16 +314,15 @@ def replace_darkfield_if_needed(
 
     Returns
     -------
-    tuple
-        ``(dark, dark_plane, fit_slices, pedestal, scores, checks,
-        record)``: the darkfield values to use from here on, and the
-        record written to the sidecar under ``"darkmap"``.
+    DarkfieldChoice
+        The darkfield to go on with, the values derived from it, the
+        record for the sidecar, and the darkfield set aside.
     """
     enabled = bool(getattr(args, "darkmap_when_dark_matters", False))
     record: dict[str, Any] = {"enabled": enabled, "applied": False}
     unchanged = (dark, dark_plane, fit_slices, pedestal, scores, checks)
     if not enabled:
-        return (*unchanged, record)
+        return DarkfieldChoice(*unchanged, record, None)
     if not checks["dark_matters"]:
         record["reason"] = (
             "the pre-fit check found that the darkfield does not matter"
@@ -297,7 +331,7 @@ def replace_darkfield_if_needed(
             "  Darkmap: on, but the darkfield does not matter - the "
             "supplied darkfield is kept"
         )
-        return (*unchanged, record)
+        return DarkfieldChoice(*unchanged, record, None)
 
     logger.info(
         "  Darkmap: the darkfield matters - building it from the darkest "
@@ -306,6 +340,24 @@ def replace_darkfield_if_needed(
     new_dark, report = build_darkmap(
         args.base_path, tile_names, args.pyramid_level, args.darkmap_n_tiles
     )
+    record.update(checks_before=checks, report=report)
+    if report["warnings"]:
+        reason = (
+            "the darkfield rebuilt from the darkest tiles failed its checks: "
+            + "; ".join(report["warnings"])
+        )
+        record.update(
+            passed=False,
+            reason=reason,
+            used={"source": "supplied"},
+            failed={"source": "darkmap", "reason": reason},
+        )
+        logger.warning(
+            "  Darkmap: the rebuilt darkfield failed its checks - the "
+            "supplied darkfield is kept"
+        )
+        return DarkfieldChoice(*unchanged, record, new_dark)
+
     new_plane = match_darkfield(new_dark, (stack.height, stack.width))
     new_slices, new_pedestal = subtract_pedestal(stack.slices, new_plane)
     new_scores = plane_scores(new_slices)
@@ -314,11 +366,20 @@ def replace_darkfield_if_needed(
     )
     record.update(
         applied=True,
-        reason="the pre-fit check found that the darkfield matters",
-        checks_before=checks,
-        report=report,
+        passed=True,
+        reason="the pre-fit check found that the darkfield matters, and "
+        "the darkfield rebuilt from the darkest tiles passed its checks",
+        used={"source": "darkmap"},
+        failed={
+            "source": "supplied",
+            "reason": "the pre-fit check found that the darkfield matters; "
+            "replaced by the darkfield rebuilt from the darkest tiles",
+        },
     )
-    return (
+    logger.info(
+        "  Darkmap: the rebuilt darkfield passed its checks and is used"
+    )
+    return DarkfieldChoice(
         new_dark,
         new_plane,
         new_slices,
@@ -326,6 +387,7 @@ def replace_darkfield_if_needed(
         new_scores,
         new_checks,
         record,
+        dark,
     )
 
 
@@ -686,15 +748,44 @@ def upsample_to_full_resolution(
     }
 
 
-def save_darkmap(
-    label: str, output_folder: Path, darkmap: np.ndarray
-) -> dict[str, str]:
+def _save_darkfield(path: Path, plane: np.ndarray) -> None:
     """
-    Save a darkfield rebuilt from the darkest tiles, as it was built.
+    Save a darkfield plane and its preview.
 
-    Written as soon as it is built, at its own (full) resolution, so
-    that it is kept whatever happens later in the run and whether or not
-    the fields are upsampled.
+    Parameters
+    ----------
+    path : Path
+        Destination ``.npy`` path; the preview is written next to it.
+    plane : np.ndarray
+        Darkfield plane, ``(height, width)``.
+
+    Returns
+    -------
+    None
+    """
+    np.save(path, plane)
+    imsave(path.with_suffix(".png"), plane, cmap="gray")
+
+
+def save_darkfield_choice(
+    label: str,
+    output_folder: Path,
+    choice: DarkfieldChoice,
+    tile_name: str,
+    args: argparse.Namespace,
+) -> None:
+    """
+    Save the darkfield used and the one that failed, at both levels.
+
+    Called only when a darkfield was rebuilt from the darkest tiles.  The
+    darkfield used is saved under the usual names,
+    ``darkfield_<label>.npy`` at the estimation level and
+    ``darkfield_<label>_level0.npy`` at full resolution, the one that
+    failed under the same names with a ``_failed`` suffix.  Both are
+    written as soon as the choice is made, so that they are kept
+    whatever happens later in the run and whether or not the fields are
+    upsampled; the later writes of the darkfield used produce the same
+    arrays.  The paths are added to ``choice.record``.
 
     Parameters
     ----------
@@ -702,21 +793,39 @@ def save_darkmap(
         Name used for the output files.
     output_folder : Path
         Folder to write into.
-    darkmap : np.ndarray
-        The rebuilt darkfield, ``(height, width)`` at full resolution.
+    choice : DarkfieldChoice
+        Output of :func:`replace_darkfield_if_needed`, with ``failed``
+        set.
+    tile_name : str
+        Tile whose full-resolution extent stands for the channel's.
+    args : argparse.Namespace
+        Parsed command-line arguments.
 
     Returns
     -------
-    dict
-        Paths of the saved array and its preview.
+    None
     """
-    path = output_folder / f"darkmap_{label}.npy"
-    np.save(path, darkmap)
-    low, high = np.percentile(darkmap, [1, 99])
-    preview = path.with_suffix(".png")
-    imsave(preview, np.clip(darkmap, low, high), cmap="gray")
-    logger.info("  Saved %s and %s", path.name, preview.name)
-    return {"path": str(path), "preview": str(preview)}
+    plane_shape = choice.dark_plane.shape
+    full_shape = probe_plane_shape(
+        args.base_path, tile_name, FULL_RESOLUTION_LEVEL
+    )
+    for role, field, suffix in (
+        ("used", choice.dark, ""),
+        ("failed", choice.failed, "_failed"),
+    ):
+        path = output_folder / f"darkfield_{label}{suffix}.npy"
+        full_path = (
+            output_folder
+            / f"darkfield_{label}{suffix}_level{FULL_RESOLUTION_LEVEL}.npy"
+        )
+        _save_darkfield(path, match_darkfield(field, plane_shape))
+        _save_darkfield(full_path, match_darkfield(field, full_shape))
+        choice.record[role].update(path=str(path), level0_path=str(full_path))
+    logger.info(
+        "  Saved the darkfield used (%s) and the one that failed (%s)",
+        choice.record["used"]["source"],
+        choice.record["failed"]["source"],
+    )
 
 
 def _write_products(
@@ -824,15 +933,7 @@ def estimate_dataset(
     scores = plane_scores(fit_slices)
     checks = prefit_checks(fit_slices, dark_plane, scores)
     # Decided before the plane filter, which then sees the new darkfield.
-    (
-        dark,
-        dark_plane,
-        fit_slices,
-        pedestal,
-        scores,
-        checks,
-        darkmap_record,
-    ) = replace_darkfield_if_needed(
+    choice = replace_darkfield_if_needed(
         stack,
         tile_names,
         dark,
@@ -843,8 +944,12 @@ def estimate_dataset(
         checks,
         args,
     )
-    if darkmap_record["applied"]:
-        darkmap_record.update(save_darkmap(label, output_folder, dark))
+    dark, dark_plane, fit_slices, pedestal, scores, checks = choice[:6]
+    darkmap_record = choice.record
+    if choice.failed is not None:
+        save_darkfield_choice(
+            label, output_folder, choice, tile_names[0], args
+        )
     plane_filter: dict[str, Any] = {
         "enabled": bool(args.drop_concentrated_planes),
         "applied": False,

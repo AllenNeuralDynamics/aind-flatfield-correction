@@ -614,7 +614,15 @@ class TestWriteProducts(unittest.TestCase):
 class TestEstimateDataset(unittest.TestCase):
     """One run, one flatfield."""
 
-    def _run(self, tmp, stack=None, dark=90.0, darkmap=None, **overrides):
+    def _run(
+        self,
+        tmp,
+        stack=None,
+        dark=90.0,
+        darkmap=None,
+        darkmap_warnings=(),
+        **overrides,
+    ):
         """
         Run the estimation with the loader and fit patched out.
 
@@ -629,6 +637,9 @@ class TestEstimateDataset(unittest.TestCase):
         darkmap : np.ndarray or None, optional
             Darkfield the patched :func:`darkmap.build_darkmap` returns,
             by default a flat plane of 90 with a faint pattern.
+        darkmap_warnings : tuple of str, optional
+            Warnings of the darkmap's own checks, by default none, so the
+            rebuilt darkfield passes.
         **overrides : Any
             Argument overrides.
 
@@ -651,7 +662,10 @@ class TestEstimateDataset(unittest.TestCase):
         self.darkmap_builder = patch.object(
             estimate,
             "build_darkmap",
-            return_value=(darkmap.astype(np.float32), {"warnings": []}),
+            return_value=(
+                darkmap.astype(np.float32),
+                {"warnings": list(darkmap_warnings)},
+            ),
         ).start()
         self.addCleanup(patch.stopall)
         with patch.object(estimate, "load_fit_stack", return_value=stack):
@@ -916,8 +930,8 @@ class TestEstimateDataset(unittest.TestCase):
         self.assertAlmostEqual(float(saved_dark.mean()), 90.0, 4)
         self.assertAlmostEqual(float(saved_full.mean()), 90.0, 3)
 
-    def test_a_rebuilt_darkfield_is_saved_as_built(self):
-        """Full resolution, with a preview, and recorded in the sidecar."""
+    def test_a_passing_darkmap_is_used_and_the_supplied_one_failed(self):
+        """Saved under the usual names; the supplied one with _failed."""
         darkmap = np.full((32, 32), 90.0)
         darkmap[:, 16:] += 4.0
         with tempfile.TemporaryDirectory() as tmp:
@@ -928,24 +942,75 @@ class TestEstimateDataset(unittest.TestCase):
                 darkmap_when_dark_matters=True,
                 upsample=False,
             )
-            saved = np.load(Path(tmp) / "darkmap_ch_405.npy")
-            preview = (Path(tmp) / "darkmap_ch_405.png").exists()
-        np.testing.assert_allclose(saved, darkmap)
-        self.assertTrue(preview)
+            out = Path(tmp)
+            used = np.load(out / "darkfield_ch_405.npy")
+            used_full = np.load(out / "darkfield_ch_405_level0.npy")
+            failed = np.load(out / "darkfield_ch_405_failed.npy")
+            failed_full = np.load(out / "darkfield_ch_405_failed_level0.npy")
+            previews = all(
+                (out / name).exists()
+                for name in (
+                    "darkfield_ch_405.png",
+                    "darkfield_ch_405_level0.png",
+                    "darkfield_ch_405_failed.png",
+                    "darkfield_ch_405_failed_level0.png",
+                )
+            )
+        record = sidecar["darkmap"]
+        self.assertTrue(record["applied"])
+        self.assertTrue(record["passed"])
+        self.assertEqual(record["used"]["source"], "darkmap")
+        self.assertEqual(record["failed"]["source"], "supplied")
+        self.assertIn("darkfield matters", record["failed"]["reason"])
         self.assertEqual(
-            Path(sidecar["darkmap"]["path"]).name, "darkmap_ch_405.npy"
+            Path(record["used"]["level0_path"]).name,
+            "darkfield_ch_405_level0.npy",
         )
         self.assertEqual(
-            Path(sidecar["darkmap"]["preview"]).name, "darkmap_ch_405.png"
+            Path(record["failed"]["path"]).name, "darkfield_ch_405_failed.npy"
         )
+        expected = np.full((8, 8), 90.0)
+        expected[:, 4:] += 4.0
+        np.testing.assert_allclose(used, expected)
+        np.testing.assert_allclose(used_full, darkmap)
+        np.testing.assert_allclose(failed, np.full((8, 8), 185.0))
+        np.testing.assert_allclose(failed_full, np.full((32, 32), 185.0))
+        self.assertTrue(previews)
 
-    def test_no_darkmap_is_saved_when_none_is_built(self):
-        """The supplied darkfield is kept: nothing new to save."""
+    def test_a_failing_darkmap_is_set_aside_and_the_supplied_one_kept(self):
+        """Its own checks warn: the run goes on with the supplied one."""
+        darkmap = np.full((32, 32), 80.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap=darkmap,
+                darkmap_warnings=["the dark planes contain light"],
+                darkmap_when_dark_matters=True,
+            )
+            out = Path(tmp)
+            used = np.load(out / "darkfield_ch_405.npy")
+            used_full = np.load(out / "darkfield_ch_405_level0.npy")
+            failed_full = np.load(out / "darkfield_ch_405_failed_level0.npy")
+        record = sidecar["darkmap"]
+        self.assertFalse(record["applied"])
+        self.assertFalse(record["passed"])
+        self.assertIn("the dark planes contain light", record["reason"])
+        self.assertEqual(record["used"]["source"], "supplied")
+        self.assertEqual(record["failed"]["source"], "darkmap")
+        self.assertEqual(record["checks_before"], sidecar["checks"])
+        self.assertAlmostEqual(sidecar["checks"]["signal"], 5.0, 3)
+        np.testing.assert_allclose(used, np.full((8, 8), 185.0))
+        np.testing.assert_allclose(used_full, np.full((32, 32), 185.0))
+        np.testing.assert_allclose(failed_full, darkmap)
+
+    def test_nothing_is_set_aside_when_no_darkmap_is_built(self):
+        """The supplied darkfield is kept: no failed darkfield."""
         with tempfile.TemporaryDirectory() as tmp:
             sidecar = self._run(tmp, darkmap_when_dark_matters=True)
             written = [path.name for path in Path(tmp).iterdir()]
-        self.assertFalse(any(name.startswith("darkmap_") for name in written))
-        self.assertNotIn("path", sidecar["darkmap"])
+        self.assertFalse(any("_failed" in name for name in written))
+        self.assertNotIn("failed", sidecar["darkmap"])
 
     def test_the_full_resolution_darkmap_is_saved_at_both_levels(self):
         """Block-averaged to the estimation level, kept at full size."""

@@ -244,12 +244,14 @@ def _add_fit_arguments(parser: argparse.ArgumentParser) -> None:
         help="When the pre-fit check finds that the darkfield matters (a "
         "per-pixel darkfield far from a scalar relative to the signal, or "
         "a dim channel above a scalar darkfield), rebuild the darkfield "
-        "from the darkest planes of the darkest tiles and use it instead.  "
-        "The pre-fit checks, including the concentrated-signal check that "
-        "--drop-concentrated-planes acts on, are then run again on the new "
-        "darkfield.  A supplied per-pixel --darkfield-image, recorded dark "
-        "frames included, is replaced too when it matters.  Off by "
-        "default.",
+        "from the darkest planes of the darkest tiles.  When the rebuilt "
+        "darkfield passes its own checks it is used instead, and the "
+        "pre-fit checks, including the concentrated-signal check that "
+        "--drop-concentrated-planes acts on, are run again on it; "
+        "otherwise the supplied darkfield is kept.  The darkfield set aside "
+        "is saved as darkfield_<name>_failed[_level0].npy.  A supplied "
+        "per-pixel --darkfield-image, recorded dark frames included, is "
+        "replaced too when it matters.  Off by default.",
     )
     parser.add_argument(
         "--darkmap-n-tiles",
