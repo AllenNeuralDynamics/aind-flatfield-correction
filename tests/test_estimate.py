@@ -621,6 +621,7 @@ class TestEstimateDataset(unittest.TestCase):
         dark=90.0,
         darkmap=None,
         darkmap_warnings=(),
+        fit_error=None,
         **overrides,
     ):
         """
@@ -640,6 +641,9 @@ class TestEstimateDataset(unittest.TestCase):
         darkmap_warnings : tuple of str, optional
             Warnings of the darkmap's own checks, by default none, so the
             rebuilt darkfield passes.
+        fit_error : Exception or None, optional
+            Raised by the patched fit instead of returning, by default
+            None.
         **overrides : Any
             Argument overrides.
 
@@ -673,6 +677,7 @@ class TestEstimateDataset(unittest.TestCase):
                 estimate,
                 "_run_fit",
                 return_value=(_plausible(), np.zeros((8, 8)), None),
+                side_effect=fit_error,
             ):
                 with patch.object(
                     estimate, "probe_plane_shape", return_value=(32, 32)
@@ -991,18 +996,131 @@ class TestEstimateDataset(unittest.TestCase):
             out = Path(tmp)
             used = np.load(out / "darkfield_ch_405.npy")
             used_full = np.load(out / "darkfield_ch_405_level0.npy")
+            failed = np.load(out / "darkfield_ch_405_failed.npy")
             failed_full = np.load(out / "darkfield_ch_405_failed_level0.npy")
+            previews = all(
+                (out / name).exists()
+                for name in (
+                    "darkfield_ch_405_failed.png",
+                    "darkfield_ch_405_failed_level0.png",
+                )
+            )
+        np.testing.assert_allclose(failed, np.full((8, 8), 80.0))
+        self.assertTrue(previews)
         record = sidecar["darkmap"]
         self.assertFalse(record["applied"])
         self.assertFalse(record["passed"])
         self.assertIn("the dark planes contain light", record["reason"])
         self.assertEqual(record["used"]["source"], "supplied")
         self.assertEqual(record["failed"]["source"], "darkmap")
-        self.assertEqual(record["checks_before"], sidecar["checks"])
+        before = dict(record["checks_before"], warnings=None)
+        self.assertEqual(before, dict(sidecar["checks"], warnings=None))
         self.assertAlmostEqual(sidecar["checks"]["signal"], 5.0, 3)
+        warning = sidecar["checks"]["warnings"][0]
+        self.assertIn("failed its checks", warning)
+        self.assertNotIn("--darkmap-when-dark-matters", warning)
         np.testing.assert_allclose(used, np.full((8, 8), 185.0))
         np.testing.assert_allclose(used_full, np.full((32, 32), 185.0))
         np.testing.assert_allclose(failed_full, darkmap)
+
+    def test_both_darkfields_are_saved_before_the_fit(self):
+        """Kept even when a later step of the run fails."""
+        darkmap = np.full((32, 32), 90.0)
+        darkmap[:, 16:] += 4.0
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                self._run(
+                    tmp,
+                    dark=185.0,
+                    darkmap=darkmap,
+                    darkmap_when_dark_matters=True,
+                    fit_error=RuntimeError("fit failed"),
+                )
+            out = Path(tmp)
+            used = np.load(out / "darkfield_ch_405.npy")
+            used_full = np.load(out / "darkfield_ch_405_level0.npy")
+            failed = np.load(out / "darkfield_ch_405_failed.npy")
+            failed_full = np.load(out / "darkfield_ch_405_failed_level0.npy")
+            self.assertFalse((out / "flatfield_ch_405.npy").exists())
+        expected = np.full((8, 8), 90.0)
+        expected[:, 4:] += 4.0
+        np.testing.assert_allclose(used, expected)
+        np.testing.assert_allclose(used_full, darkmap)
+        np.testing.assert_allclose(failed, np.full((8, 8), 185.0))
+        np.testing.assert_allclose(failed_full, np.full((32, 32), 185.0))
+
+    def test_an_error_building_the_darkmap_ends_the_run(self):
+        """The supplied darkfield is not silently kept."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(
+                estimate,
+                "build_darkmap",
+                side_effect=RuntimeError("tile unreadable"),
+            ):
+                with patch.object(
+                    estimate, "load_fit_stack", return_value=_stack()
+                ):
+                    with self.assertRaises(RuntimeError):
+                        estimate.estimate_dataset(
+                            "ch_405",
+                            TILE_NAMES,
+                            185.0,
+                            _args(
+                                skip_search=True,
+                                darkmap_when_dark_matters=True,
+                            ),
+                            Path(tmp),
+                            dict(BASIC_CONFIG),
+                            {},
+                        )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_a_supplied_per_pixel_darkfield_that_matters_is_replaced(self):
+        """Recorded dark frames too: set aside as the failed one."""
+        supplied = 185.0 + 2.0 * np.tile([-1.0, 1.0], (8, 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=supplied,
+                darkfield_image="dark_frames.npy",
+                darkmap_when_dark_matters=True,
+            )
+            failed = np.load(Path(tmp) / "darkfield_ch_405_failed.npy")
+        before = sidecar["darkmap"]["checks_before"]
+        self.assertTrue(before["per_pixel_darkfield"])
+        self.assertTrue(before["dark_matters"])
+        self.assertIn("the darkfield matters", before["warnings"][0])
+        self.assertTrue(sidecar["darkmap"]["applied"])
+        self.assertEqual(sidecar["darkmap"]["failed"]["source"], "supplied")
+        np.testing.assert_allclose(failed, supplied)
+
+    def test_a_flat_rebuilt_darkfield_does_not_ask_for_the_flag(self):
+        """Dim above a flat rebuilt darkfield: recorded frames are needed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap=np.full((8, 8), 188.0),
+                darkmap_when_dark_matters=True,
+            )
+        self.assertTrue(sidecar["darkmap"]["applied"])
+        self.assertFalse(sidecar["checks"]["per_pixel_darkfield"])
+        warning = sidecar["checks"]["warnings"][0]
+        self.assertIn("dim channel", warning)
+        self.assertIn("was rebuilt from the darkest tiles", warning)
+        self.assertNotIn("--darkmap-when-dark-matters", warning)
+
+    def test_the_darkmap_works_with_the_per_z_median_method(self):
+        """The darkfield choice does not depend on the fitting method."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap_when_dark_matters=True,
+                method="per-z-median",
+            )
+        self.assertEqual(sidecar["method"], "per-z-median")
+        self.assertTrue(sidecar["darkmap"]["applied"])
 
     def test_nothing_is_set_aside_when_no_darkmap_is_built(self):
         """The supplied darkfield is kept: no failed darkfield."""

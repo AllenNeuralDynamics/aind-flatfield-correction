@@ -97,6 +97,7 @@ Named after `--output-name`, or after the last segment of `base_path` if you omi
 | `flatfield_<name>_level0.npy` | The same flatfield resampled to full resolution, unless `--no-upsample` |
 | `darkfield_<name>.npy` | The darkfield plane that was actually subtracted before fitting |
 | `darkfield_<name>_level0.npy` | The darkfield at full resolution, unless `--no-upsample` |
+| `darkfield_<name>.png` | Preview of the darkfield used at the estimation level; only when `--darkmap-when-dark-matters` rebuilt one |
 | `darkfield_<name>_failed.npy`, `darkfield_<name>_failed_level0.npy` | The darkfield set aside when `--darkmap-when-dark-matters` rebuilt one, at both levels with `.png` previews: the supplied darkfield when the rebuilt one passed its checks, otherwise the rebuilt one |
 | `flatfield_<name>.json` | Sidecar: solver config, chosen parameters, the pre-fit `checks`, the `darkmap` and `plane_filter` records, search report, flatfield statistics, the plausibility verdict, the scaling applied, provenance, and the list of tiles used |
 | `metadata/estimation.log` | The whole run's log |
@@ -165,8 +166,9 @@ estimation.
      SmartSPIM channels. With a scalar darkfield the error cannot be measured, so a signal
      below 30 counts is flagged instead. Either case sets `dark_matters`; with
      `--darkmap-when-dark-matters` the darkfield is then rebuilt from the darkest tiles
-     (see [Building a darkfield for dim channels](#building-a-darkfield-for-dim-channels))
-     and this step runs again on the new darkfield, so step 4 acts on the re-checked stack.
+     (see [Building a darkfield for dim channels](#building-a-darkfield-for-dim-channels)).
+     If the rebuilt darkfield passes its own checks, this step runs again on it, so step 4
+     acts on the re-checked stack; otherwise the supplied darkfield is kept.
    - *The signal is concentrated.* The check fires on either of two signs, and records its
      verdict as `concentrated_signal`:
      - `plane_concentration`: the brightest 3.6% of planes hold more than 45% of the fit
