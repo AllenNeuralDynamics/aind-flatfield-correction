@@ -97,6 +97,7 @@ Named after `--output-name`, or after the last segment of `base_path` if you omi
 | `flatfield_<name>_level0.npy` | The same flatfield resampled to full resolution, unless `--no-upsample` |
 | `darkfield_<name>.npy` | The darkfield plane that was actually subtracted before fitting |
 | `darkfield_<name>_level0.npy` | The darkfield at full resolution, unless `--no-upsample` |
+| `darkmap_<name>.npy` / `.png` | The darkfield rebuilt from the darkest tiles, at full resolution as built, with a preview; only when `--darkmap-when-dark-matters` rebuilt it |
 | `flatfield_<name>.json` | Sidecar: solver config, chosen parameters, the pre-fit `checks`, the `darkmap` and `plane_filter` records, search report, flatfield statistics, the plausibility verdict, the scaling applied, provenance, and the list of tiles used |
 | `metadata/estimation.log` | The whole run's log |
 | `metadata/tiles_<name>.json` | One record per tile that contributed to the fit |
@@ -266,7 +267,9 @@ darkfield from the darkest tiles of the run whenever step 3 finds that the darkf
 matters, re-runs the pre-fit checks on it, and keeps the supplied darkfield otherwise. The
 sidecar's `darkmap` block records whether it was `enabled` and `applied`, the reason, the
 checks before the rebuild (`checks_before`), and the darkmap report described below;
-`darkfield_<name>.npy` and `darkfield_<name>_level0.npy` are then the rebuilt darkfield,
+the rebuilt darkfield is saved as `darkmap_<name>.npy` (full resolution, with a `.png`
+preview; its path is the block's `path`), and `darkfield_<name>.npy` and
+`darkfield_<name>_level0.npy` are then that darkfield,
 while the sidecar's `darkfield_image`/`darkfield_value` still name the input. `checks`
 are those of the rebuilt darkfield: on a dim channel `dark_matters` usually stays true,
 since the darkfield still decides the flatfield, but it is now measured from the data. A

@@ -916,6 +916,37 @@ class TestEstimateDataset(unittest.TestCase):
         self.assertAlmostEqual(float(saved_dark.mean()), 90.0, 4)
         self.assertAlmostEqual(float(saved_full.mean()), 90.0, 3)
 
+    def test_a_rebuilt_darkfield_is_saved_as_built(self):
+        """Full resolution, with a preview, and recorded in the sidecar."""
+        darkmap = np.full((32, 32), 90.0)
+        darkmap[:, 16:] += 4.0
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap=darkmap,
+                darkmap_when_dark_matters=True,
+                upsample=False,
+            )
+            saved = np.load(Path(tmp) / "darkmap_ch_405.npy")
+            preview = (Path(tmp) / "darkmap_ch_405.png").exists()
+        np.testing.assert_allclose(saved, darkmap)
+        self.assertTrue(preview)
+        self.assertEqual(
+            Path(sidecar["darkmap"]["path"]).name, "darkmap_ch_405.npy"
+        )
+        self.assertEqual(
+            Path(sidecar["darkmap"]["preview"]).name, "darkmap_ch_405.png"
+        )
+
+    def test_no_darkmap_is_saved_when_none_is_built(self):
+        """The supplied darkfield is kept: nothing new to save."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(tmp, darkmap_when_dark_matters=True)
+            written = [path.name for path in Path(tmp).iterdir()]
+        self.assertFalse(any(name.startswith("darkmap_") for name in written))
+        self.assertNotIn("path", sidecar["darkmap"])
+
     def test_the_full_resolution_darkmap_is_saved_at_both_levels(self):
         """Block-averaged to the estimation level, kept at full size."""
         darkmap = np.full((32, 32), 90.0)

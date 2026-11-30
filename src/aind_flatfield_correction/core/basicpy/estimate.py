@@ -109,7 +109,7 @@ def prefit_checks(
     Two conditions were found to decide whether a flatfield is valid,
     and both can be measured before the fit.
 
-    * **The darkfield matters.**  The flatfield error is about the
+    * The darkfield matters. The flatfield error is about the
       darkfield error divided by the signal.  With a per-pixel darkfield,
       ``dark_error_ratio`` is how far it is from a scalar, relative to the
       signal: above :data:`DARK_ERROR_WARN` the darkfield decides the
@@ -119,7 +119,7 @@ def prefit_checks(
       a large part of the signal.  ``dark_matters`` records the verdict;
       with ``--darkmap-when-dark-matters`` it decides whether the
       darkfield is rebuilt from the darkest tiles.
-    * **The signal is concentrated.**  When the brightest planes hold more
+    * The signal is concentrated. When the brightest planes hold more
       than :data:`CONCENTRATION_WARN` of the fit objective, or when more
       than :data:`CONCENTRATED_PLANES_WARN` of all planes are bright and
       have one dominant bright region, the flatfield can learn the tissue
@@ -686,6 +686,39 @@ def upsample_to_full_resolution(
     }
 
 
+def save_darkmap(
+    label: str, output_folder: Path, darkmap: np.ndarray
+) -> dict[str, str]:
+    """
+    Save a darkfield rebuilt from the darkest tiles, as it was built.
+
+    Written as soon as it is built, at its own (full) resolution, so
+    that it is kept whatever happens later in the run and whether or not
+    the fields are upsampled.
+
+    Parameters
+    ----------
+    label : str
+        Name used for the output files.
+    output_folder : Path
+        Folder to write into.
+    darkmap : np.ndarray
+        The rebuilt darkfield, ``(height, width)`` at full resolution.
+
+    Returns
+    -------
+    dict
+        Paths of the saved array and its preview.
+    """
+    path = output_folder / f"darkmap_{label}.npy"
+    np.save(path, darkmap)
+    low, high = np.percentile(darkmap, [1, 99])
+    preview = path.with_suffix(".png")
+    imsave(preview, np.clip(darkmap, low, high), cmap="gray")
+    logger.info("  Saved %s and %s", path.name, preview.name)
+    return {"path": str(path), "preview": str(preview)}
+
+
 def _write_products(
     label: str,
     output_folder: Path,
@@ -810,6 +843,8 @@ def estimate_dataset(
         checks,
         args,
     )
+    if darkmap_record["applied"]:
+        darkmap_record.update(save_darkmap(label, output_folder, dark))
     plane_filter: dict[str, Any] = {
         "enabled": bool(args.drop_concentrated_planes),
         "applied": False,
