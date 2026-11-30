@@ -179,6 +179,31 @@ class TestPrefitChecks(unittest.TestCase):
             ["no signal above the darkfield in the fit planes"],
         )
 
+    def test_the_darkfield_matters_for_a_dim_channel(self):
+        """A scalar darkfield under 5 counts of signal."""
+        self.assertTrue(
+            self._checks(5.0, np.full((8, 8), 90.0))["dark_matters"]
+        )
+
+    def test_the_darkfield_matters_for_a_large_darkfield_error(self):
+        """A per-pixel darkfield 20% of the signal from a scalar."""
+        dark = 90.0 + np.tile([-1.0, 1.0], (8, 4))
+        self.assertTrue(self._checks(5.0, dark)["dark_matters"])
+
+    def test_the_darkfield_does_not_matter_for_a_bright_channel(self):
+        """Scalar or per-pixel, 150 counts of signal is enough."""
+        dark = 90.0 + np.tile([-1.0, 1.0], (8, 4))
+        self.assertFalse(self._checks(150.0, dark)["dark_matters"])
+        self.assertFalse(
+            self._checks(150.0, np.full((8, 8), 105.0))["dark_matters"]
+        )
+
+    def test_the_darkfield_does_not_matter_without_signal(self):
+        """No signal is its own warning: nothing to fit a flatfield on."""
+        self.assertFalse(
+            self._checks(0.0, np.full((8, 8), 90.0))["dark_matters"]
+        )
+
     def test_concentrated_signal(self):
         """A few planes with one bright region hold most of the objective."""
         slices = np.full((40, 8, 8), 150.0, dtype=np.float32)
@@ -589,7 +614,7 @@ class TestWriteProducts(unittest.TestCase):
 class TestEstimateDataset(unittest.TestCase):
     """One run, one flatfield."""
 
-    def _run(self, tmp, stack=None, **overrides):
+    def _run(self, tmp, stack=None, dark=90.0, darkmap=None, **overrides):
         """
         Run the estimation with the loader and fit patched out.
 
@@ -599,6 +624,11 @@ class TestEstimateDataset(unittest.TestCase):
             Output folder.
         stack : FitStack or None, optional
             Stack the loader returns, by default :func:`_stack`.
+        dark : float, optional
+            Scalar darkfield supplied to the run, by default 90.
+        darkmap : np.ndarray or None, optional
+            Darkfield the patched :func:`darkmap.build_darkmap` returns,
+            by default a flat plane of 90 with a faint pattern.
         **overrides : Any
             Argument overrides.
 
@@ -611,11 +641,19 @@ class TestEstimateDataset(unittest.TestCase):
             **{
                 "skip_search": True,
                 "validate": False,
-                "darkfield_value": 90.0,
+                "darkfield_value": dark,
                 **overrides,
             }
         )
         stack = _stack() if stack is None else stack
+        if darkmap is None:
+            darkmap = 90.0 + 0.01 * np.tile([-1.0, 1.0], (8, 4))
+        self.darkmap_builder = patch.object(
+            estimate,
+            "build_darkmap",
+            return_value=(darkmap.astype(np.float32), {"warnings": []}),
+        ).start()
+        self.addCleanup(patch.stopall)
         with patch.object(estimate, "load_fit_stack", return_value=stack):
             with patch.object(
                 estimate,
@@ -628,7 +666,7 @@ class TestEstimateDataset(unittest.TestCase):
                     return estimate.estimate_dataset(
                         "ch_405",
                         TILE_NAMES,
-                        90.0,
+                        dark,
                         args,
                         Path(tmp),
                         dict(BASIC_CONFIG),
@@ -831,6 +869,143 @@ class TestEstimateDataset(unittest.TestCase):
         self.assertIn(
             "no concentrated signal", sidecar["plane_filter"]["reason"]
         )
+
+    def test_the_darkmap_is_off_by_default(self):
+        """A dim channel only warns unless the darkmap is asked for."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(tmp, dark=185.0)
+        self.assertTrue(sidecar["checks"]["dark_matters"])
+        self.assertEqual(
+            sidecar["darkmap"], {"enabled": False, "applied": False}
+        )
+        self.darkmap_builder.assert_not_called()
+
+    def test_the_darkmap_keeps_a_darkfield_that_does_not_matter(self):
+        """On, but 100 counts above a scalar darkfield is enough."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(tmp, darkmap_when_dark_matters=True)
+        self.assertFalse(sidecar["checks"]["dark_matters"])
+        self.assertTrue(sidecar["darkmap"]["enabled"])
+        self.assertFalse(sidecar["darkmap"]["applied"])
+        self.assertIn("does not matter", sidecar["darkmap"]["reason"])
+        self.assertEqual(sidecar["darkfield_mean"], 90.0)
+        self.darkmap_builder.assert_not_called()
+
+    def test_the_darkmap_replaces_a_darkfield_that_matters(self):
+        """A dim channel: the darkfield is rebuilt and the checks rerun."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap_when_dark_matters=True,
+                darkmap_n_tiles=6,
+            )
+            saved_dark = np.load(Path(tmp) / "darkfield_ch_405.npy")
+            saved_full = np.load(Path(tmp) / "darkfield_ch_405_level0.npy")
+        self.darkmap_builder.assert_called_once_with(
+            "/data/ch_405", TILE_NAMES, 3, 6
+        )
+        record = sidecar["darkmap"]
+        self.assertTrue(record["applied"])
+        self.assertTrue(record["checks_before"]["dark_matters"])
+        self.assertEqual(record["report"], {"warnings": []})
+        self.assertFalse(sidecar["checks"]["dark_matters"])
+        self.assertTrue(sidecar["checks"]["per_pixel_darkfield"])
+        self.assertAlmostEqual(sidecar["checks"]["signal"], 100.0, 3)
+        self.assertAlmostEqual(sidecar["darkfield_mean"], 90.0, 4)
+        self.assertAlmostEqual(float(saved_dark.mean()), 90.0, 4)
+        self.assertAlmostEqual(float(saved_full.mean()), 90.0, 3)
+
+    def test_the_full_resolution_darkmap_is_saved_at_both_levels(self):
+        """Block-averaged to the estimation level, kept at full size."""
+        darkmap = np.full((32, 32), 90.0)
+        darkmap[:, 16:] += 4.0
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                dark=185.0,
+                darkmap=darkmap,
+                darkmap_when_dark_matters=True,
+            )
+            saved_dark = np.load(Path(tmp) / "darkfield_ch_405.npy")
+            saved_full = np.load(Path(tmp) / "darkfield_ch_405_level0.npy")
+        expected = np.full((8, 8), 90.0)
+        expected[:, 4:] += 4.0
+        np.testing.assert_allclose(saved_dark, expected)
+        np.testing.assert_allclose(saved_full, darkmap)
+        self.assertTrue(sidecar["checks"]["per_pixel_darkfield"])
+
+    def test_the_rebuilt_darkfield_warning_does_not_ask_for_the_flag(self):
+        """Already rebuilt: the warning says so instead."""
+        darkmap = 90.0 + 2.0 * np.tile([-1.0, 1.0], (8, 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                stack=_stack()._replace(
+                    slices=np.full((8, 8, 8), 95.0, dtype=np.float32)
+                ),
+                dark=94.0,
+                darkmap=darkmap,
+                darkmap_when_dark_matters=True,
+            )
+        self.assertTrue(sidecar["darkmap"]["applied"])
+        self.assertTrue(sidecar["checks"]["dark_matters"])
+        warning = sidecar["checks"]["warnings"][0]
+        self.assertIn("rebuilt from the darkest tiles", warning)
+        self.assertNotIn("--darkmap-when-dark-matters", warning)
+        self.assertIn(
+            "--darkmap-when-dark-matters",
+            sidecar["darkmap"]["checks_before"]["warnings"][0],
+        )
+
+    def test_the_plane_filter_acts_after_the_darkmap(self):
+        """The concentrated-signal gate is decided on the new darkfield."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(
+                estimate,
+                "drop_concentrated_planes",
+                wraps=tiles.drop_concentrated_planes,
+            ) as dropper:
+                sidecar = self._run(
+                    tmp,
+                    stack=_concentrated_stack(),
+                    dark=85.0,
+                    darkmap_when_dark_matters=True,
+                    drop_concentrated_planes=True,
+                )
+        # Supplied 85: dim planes 15 counts above it; rebuilt 90: 10.
+        self.assertAlmostEqual(
+            sidecar["darkmap"]["checks_before"]["signal"], 15.0, 3
+        )
+        fitted, _, scores = dropper.call_args.args
+        self.assertAlmostEqual(float(np.median(scores["mean"])), 10.0, 1)
+        self.assertAlmostEqual(float(np.median(fitted)), 10.0, 1)
+        self.assertTrue(sidecar["darkmap"]["applied"])
+        self.assertTrue(sidecar["checks"]["concentrated_signal"])
+        self.assertTrue(sidecar["plane_filter"]["applied"])
+        self.assertEqual(sidecar["plane_filter"]["n_dropped"], 1)
+        self.assertEqual(sidecar["n_fit_images"], 7)
+
+    def test_the_plane_filter_acts_when_the_darkfield_does_not_matter(self):
+        """Both on: a bright channel keeps its darkfield, drops the plane."""
+        # 100 counts above the darkfield, with the bright region still
+        # above 3x the median plane mean.
+        stack = _concentrated_stack()
+        slices = stack.slices + 100.0
+        slices[1, 2:5, 2:5] = 3090.0
+        stack = stack._replace(slices=slices)
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._run(
+                tmp,
+                stack=stack,
+                darkmap_when_dark_matters=True,
+                drop_concentrated_planes=True,
+            )
+        self.assertFalse(sidecar["darkmap"]["applied"])
+        self.assertTrue(sidecar["checks"]["concentrated_signal"])
+        self.assertTrue(sidecar["plane_filter"]["applied"])
+        self.assertEqual(sidecar["n_fit_images"], 7)
+        self.darkmap_builder.assert_not_called()
 
     def test_the_figures_show_the_scaled_flatfield(self):
         """They should show what an apply step will actually do."""

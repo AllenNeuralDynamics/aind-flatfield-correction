@@ -97,7 +97,7 @@ Named after `--output-name`, or after the last segment of `base_path` if you omi
 | `flatfield_<name>_level0.npy` | The same flatfield resampled to full resolution, unless `--no-upsample` |
 | `darkfield_<name>.npy` | The darkfield plane that was actually subtracted before fitting |
 | `darkfield_<name>_level0.npy` | The darkfield at full resolution, unless `--no-upsample` |
-| `flatfield_<name>.json` | Sidecar: solver config, chosen parameters, the pre-fit `checks`, the `plane_filter` record, search report, flatfield statistics, the plausibility verdict, the scaling applied, provenance, and the list of tiles used |
+| `flatfield_<name>.json` | Sidecar: solver config, chosen parameters, the pre-fit `checks`, the `darkmap` and `plane_filter` records, search report, flatfield statistics, the plausibility verdict, the scaling applied, provenance, and the list of tiles used |
 | `metadata/estimation.log` | The whole run's log |
 | `metadata/tiles_<name>.json` | One record per tile that contributed to the fit |
 | `<name>/*.png` | Inspection figures, only with `--validate` |
@@ -162,7 +162,10 @@ estimation.
      10% the darkfield decides the flatfield and must be accurate. It measured 25–150% on dim
      HCR channels, whose scalar-darkfield flats were worse than no flatfield, and about 1% on
      SmartSPIM channels. With a scalar darkfield the error cannot be measured, so a signal
-     below 30 counts is flagged instead.
+     below 30 counts is flagged instead. Either case sets `dark_matters`; with
+     `--darkmap-when-dark-matters` the darkfield is then rebuilt from the darkest tiles
+     (see [Building a darkfield for dim channels](#building-a-darkfield-for-dim-channels))
+     and this step runs again on the new darkfield, so step 4 acts on the re-checked stack.
    - *The signal is concentrated.* The check fires on either of two signs, and records its
      verdict as `concentrated_signal`:
      - `plane_concentration`: the brightest 3.6% of planes hold more than 45% of the fit
@@ -257,6 +260,26 @@ A darkfield built by `darkmap` holds that pattern instead, and the flatfield is 
 vignetting (largest boost 1.4×):
 
 ![Scalar darkfield against a darkfield built from the darkest tiles](https://github.com/AllenNeuralDynamics/aind-flatfield-correction/blob/main/imgs/darkmap_vs_scalar_dark.png?raw=true)
+
+The estimator can do this on its own: with `--darkmap-when-dark-matters` it builds the
+darkfield from the darkest tiles of the run whenever step 3 finds that the darkfield
+matters, re-runs the pre-fit checks on it, and keeps the supplied darkfield otherwise. The
+sidecar's `darkmap` block records whether it was `enabled` and `applied`, the reason, the
+checks before the rebuild (`checks_before`), and the darkmap report described below;
+`darkfield_<name>.npy` and `darkfield_<name>_level0.npy` are then the rebuilt darkfield,
+while the sidecar's `darkfield_image`/`darkfield_value` still name the input. `checks`
+are those of the rebuilt darkfield: on a dim channel `dark_matters` usually stays true,
+since the darkfield still decides the flatfield, but it is now measured from the data. A
+supplied per-pixel darkfield, recorded dark frames included, is replaced too when it
+matters, and an error while building the darkfield ends the run.
+
+```bash
+aind-flatfield-estimate \
+    s3://bucket/dataset/SPIM --tile-pattern '_ch_488\.ome\.zarr$' \
+    --darkmap-when-dark-matters --drop-concentrated-planes --output-folder ./flats
+```
+
+Or build it as a separate step:
 
 ```bash
 aind-flatfield-darkmap \
@@ -392,6 +415,8 @@ The scaling is on by default:
 | `--darkfield-image` | — | `.npy`/`.tif` darkfield; takes precedence, and a stack of dark frames is averaged to one plane. A full-resolution darkfield that is an exact multiple of the estimation level is averaged over blocks (a pyramid level is the block mean of full resolution, so this keeps the camera pattern the level holds); any other size is resized |
 | `--output-folder` | `flatfield_estimation` | Where the products are written |
 | `--method` | `fit` | `fit` is one joint fit; `per-z-median` fits each Z index across all tiles and takes the pixelwise median |
+| `--darkmap-when-dark-matters` | off | When the step-3 check finds that the darkfield matters, rebuild it from the darkest tiles and re-run the checks before step 4 |
+| `--darkmap-n-tiles` | `12` | How many of the darkest tiles that darkfield is built from |
 | `--drop-concentrated-planes` | off | When the step-3 check finds concentrated signal, drop the bright planes with one dominant bright region before the fit (step 4); healthy channels keep every plane; only with `--method fit` |
 | `--basic-config` | built-in | Solver configuration; see below |
 | `--upsample` / `--no-upsample` | on | Also save both fields resampled to the full-resolution level |

@@ -32,6 +32,7 @@ from aind_flatfield_correction.core.basicpy.config import (
     DIM_SIGNAL_WARN,
     baseline_params,
 )
+from aind_flatfield_correction.core.basicpy.darkmap import build_darkmap
 from aind_flatfield_correction.core.basicpy.figures import (
     save_validation_figures,
 )
@@ -100,6 +101,7 @@ def prefit_checks(
     fit_slices: np.ndarray,
     dark_plane: np.ndarray,
     scores: dict[str, np.ndarray],
+    darkmap_applied: bool = False,
 ) -> dict[str, Any]:
     """
     Check the fitting stack for the conditions that broke flatfields.
@@ -114,7 +116,9 @@ def prefit_checks(
       flatfield and must be accurate.  With a scalar darkfield the error
       cannot be measured, so a signal below :data:`DIM_SIGNAL_WARN` counts
       is flagged instead: the camera pattern a scalar leaves behind is then
-      a large part of the signal.
+      a large part of the signal.  ``dark_matters`` records the verdict;
+      with ``--darkmap-when-dark-matters`` it decides whether the
+      darkfield is rebuilt from the darkest tiles.
     * **The signal is concentrated.**  When the brightest planes hold more
       than :data:`CONCENTRATION_WARN` of the fit objective, or when more
       than :data:`CONCENTRATED_PLANES_WARN` of all planes are bright and
@@ -136,6 +140,11 @@ def prefit_checks(
         Darkfield plane subtracted from it.
     scores : dict
         Output of :func:`tiles.plane_scores` for ``fit_slices``.
+    darkmap_applied : bool, optional
+        Whether ``dark_plane`` was already rebuilt from the darkest tiles,
+        by default False.  ``dark_matters`` then still records whether the
+        darkfield decides the flatfield, but the warnings no longer point
+        to the rebuild.
 
     Returns
     -------
@@ -169,23 +178,37 @@ def prefit_checks(
         ),
         "warnings": [],
     }
+    large_dark_error = (
+        signal > 0
+        and per_pixel
+        and checks["dark_error_ratio"] > DARK_ERROR_WARN
+    )
+    dim_channel = signal > 0 and not per_pixel and signal < DIM_SIGNAL_WARN
+    checks["dark_matters"] = bool(large_dark_error or dim_channel)
     warnings = checks["warnings"]
     if signal <= 0:
         warnings.append("no signal above the darkfield in the fit planes")
-    elif per_pixel and checks["dark_error_ratio"] > DARK_ERROR_WARN:
+    elif large_dark_error:
         warnings.append(
             f"the darkfield matters: it differs from a scalar by "
             f"{checks['dark_error_ratio']:.0%} of the signal "
             f"({signal:.1f} counts), and the flatfield error is about the "
             "darkfield error over the signal, so the darkfield must be "
             "accurate"
+            + (
+                " (it was rebuilt from the darkest tiles)"
+                if darkmap_applied
+                else "; --darkmap-when-dark-matters rebuilds it from the "
+                "darkest tiles"
+            )
         )
-    elif not per_pixel and signal < DIM_SIGNAL_WARN:
+    elif dim_channel:
         warnings.append(
             f"dim channel: the signal is {signal:.1f} counts above a scalar "
             "darkfield, which leaves the camera pattern in the flatfield; "
             "supply a measured per-pixel darkfield (recorded dark frames, or "
-            "one built with core.basicpy.darkmap)"
+            "one built from the darkest tiles with "
+            "--darkmap-when-dark-matters or core.basicpy.darkmap)"
         )
     if checks["concentrated_signal"]:
         warnings.append(
@@ -198,6 +221,112 @@ def prefit_checks(
     for message in warnings:
         logger.warning("  Pre-fit check: %s", message)
     return checks
+
+
+def replace_darkfield_if_needed(
+    stack: FitStack,
+    tile_names: list[str],
+    dark: np.ndarray | float,
+    dark_plane: np.ndarray,
+    fit_slices: np.ndarray,
+    pedestal: dict[str, float],
+    scores: dict[str, np.ndarray],
+    checks: dict[str, Any],
+    args: argparse.Namespace,
+) -> tuple[
+    np.ndarray | float,
+    np.ndarray,
+    np.ndarray,
+    dict[str, float],
+    dict[str, np.ndarray],
+    dict[str, Any],
+    dict[str, Any],
+]:
+    """
+    Rebuild the darkfield from the darkest tiles when the darkfield matters.
+
+    With ``--darkmap-when-dark-matters`` and ``checks["dark_matters"]``
+    the darkfield is rebuilt with :func:`darkmap.build_darkmap`, the stack
+    is dark-subtracted again and the pre-fit checks are run again, so that
+    every later step, the concentrated-signal plane filter included, sees
+    the new darkfield.  Otherwise everything is returned unchanged.
+
+    A supplied per-pixel darkfield, recorded dark frames included, is
+    replaced as well when it matters.  Any error raised while building
+    the darkfield ends the run; the supplied darkfield is not silently
+    kept.
+
+    Parameters
+    ----------
+    stack : FitStack
+        Loaded fitting stack, before any darkfield subtraction.
+    tile_names : list of str
+        Tile names of the run.
+    dark : np.ndarray or float
+        The darkfield as supplied.
+    dark_plane : np.ndarray
+        ``dark`` matched to the stack's plane shape, ``(height, width)``.
+    fit_slices : np.ndarray
+        ``stack.slices`` minus ``dark_plane``, ``(n_planes, height, width)``.
+    pedestal : dict
+        Pedestal record of that subtraction.
+    scores : dict
+        Plane scores of ``fit_slices``.
+    checks : dict
+        Pre-fit checks of ``fit_slices``.
+    args : argparse.Namespace
+        Parsed command-line arguments.
+
+    Returns
+    -------
+    tuple
+        ``(dark, dark_plane, fit_slices, pedestal, scores, checks,
+        record)``: the darkfield values to use from here on, and the
+        record written to the sidecar under ``"darkmap"``.
+    """
+    enabled = bool(getattr(args, "darkmap_when_dark_matters", False))
+    record: dict[str, Any] = {"enabled": enabled, "applied": False}
+    unchanged = (dark, dark_plane, fit_slices, pedestal, scores, checks)
+    if not enabled:
+        return (*unchanged, record)
+    if not checks["dark_matters"]:
+        record["reason"] = (
+            "the pre-fit check found that the darkfield does not matter"
+        )
+        logger.info(
+            "  Darkmap: on, but the darkfield does not matter - the "
+            "supplied darkfield is kept"
+        )
+        return (*unchanged, record)
+
+    logger.info(
+        "  Darkmap: the darkfield matters - building it from the darkest "
+        "tiles"
+    )
+    new_dark, report = build_darkmap(
+        args.base_path, tile_names, args.pyramid_level, args.darkmap_n_tiles
+    )
+    new_plane = match_darkfield(new_dark, (stack.height, stack.width))
+    new_slices, new_pedestal = subtract_pedestal(stack.slices, new_plane)
+    new_scores = plane_scores(new_slices)
+    new_checks = prefit_checks(
+        new_slices, new_plane, new_scores, darkmap_applied=True
+    )
+    record.update(
+        applied=True,
+        reason="the pre-fit check found that the darkfield matters",
+        checks_before=checks,
+        report=report,
+    )
+    return (
+        new_dark,
+        new_plane,
+        new_slices,
+        new_pedestal,
+        new_scores,
+        new_checks,
+        record,
+    )
 
 
 def select_parameters(
@@ -490,9 +619,10 @@ def upsample_to_full_resolution(
     applied to full-resolution voxels, so both the flatfield and the
     darkfield have to be resampled to that extent.
 
-    The darkfield is resampled from the original image (or the scalar
-    camera offset), not from the plane that was matched to the estimation
-    level.
+    The darkfield is resampled from the image at its own resolution (or
+    the scalar camera offset), not from the plane that was matched to the
+    estimation level.  This is the supplied darkfield, or the one rebuilt
+    from the darkest tiles by :func:`replace_darkfield_if_needed`.
 
     Parameters
     ----------
@@ -504,8 +634,8 @@ def upsample_to_full_resolution(
         The fitted flatfield, at the estimation level, already rescaled
         when scaling is on: the same factor then holds at both levels.
     dark : np.ndarray or float
-        The darkfield as supplied: an image at its own resolution, or a
-        scalar pedestal.
+        The darkfield in use: an image at its own resolution, or a scalar
+        pedestal.
     tile_name : str
         Tile whose full-resolution extent stands for the channel's.
     args : argparse.Namespace
@@ -660,6 +790,26 @@ def estimate_dataset(
     fit_slices, pedestal = subtract_pedestal(stack.slices, dark_plane)
     scores = plane_scores(fit_slices)
     checks = prefit_checks(fit_slices, dark_plane, scores)
+    # Decided before the plane filter, which then sees the new darkfield.
+    (
+        dark,
+        dark_plane,
+        fit_slices,
+        pedestal,
+        scores,
+        checks,
+        darkmap_record,
+    ) = replace_darkfield_if_needed(
+        stack,
+        tile_names,
+        dark,
+        dark_plane,
+        fit_slices,
+        pedestal,
+        scores,
+        checks,
+        args,
+    )
     plane_filter: dict[str, Any] = {
         "enabled": bool(args.drop_concentrated_planes),
         "applied": False,
@@ -715,6 +865,7 @@ def estimate_dataset(
         "basic_config": basic_config,
         "method": args.method,
         "checks": checks,
+        "darkmap": darkmap_record,
         "plane_filter": plane_filter,
         "search": search_report,
         "confirm": confirm,

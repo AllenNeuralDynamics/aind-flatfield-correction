@@ -59,6 +59,7 @@ import re
 from pathlib import Path
 
 from aind_flatfield_correction.core.basicpy.config import (
+    DARKMAP_N_TILES,
     FLAT_SCALE_PERCENTILE,
     load_basic_config,
 )
@@ -113,6 +114,34 @@ def _percentile(text: str) -> float:
         raise argparse.ArgumentTypeError(
             f"percentile must be in (0, 100], got {value:g}"
         )
+    return value
+
+
+def _positive_int(text: str) -> int:
+    """
+    Parse a count argument, rejecting values below 1.
+
+    Parameters
+    ----------
+    text : str
+        The value as given on the command line.
+
+    Returns
+    -------
+    int
+        The count.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        If the value is not an integer of at least 1.
+    """
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
     return value
 
 
@@ -208,6 +237,26 @@ def _add_fit_arguments(parser: argparse.ArgumentParser) -> None:
         "above 3x its median) before the fit, so the flatfield does not "
         "learn a bright tissue region.  Healthy channels keep every plane.  "
         "Off by default; only with --method fit.",
+    )
+    parser.add_argument(
+        "--darkmap-when-dark-matters",
+        action="store_true",
+        help="When the pre-fit check finds that the darkfield matters (a "
+        "per-pixel darkfield far from a scalar relative to the signal, or "
+        "a dim channel above a scalar darkfield), rebuild the darkfield "
+        "from the darkest planes of the darkest tiles and use it instead.  "
+        "The pre-fit checks, including the concentrated-signal check that "
+        "--drop-concentrated-planes acts on, are then run again on the new "
+        "darkfield.  A supplied per-pixel --darkfield-image, recorded dark "
+        "frames included, is replaced too when it matters.  Off by "
+        "default.",
+    )
+    parser.add_argument(
+        "--darkmap-n-tiles",
+        type=_positive_int,
+        default=DARKMAP_N_TILES,
+        help="Number of darkest tiles --darkmap-when-dark-matters builds "
+        f"the darkfield from (default {DARKMAP_N_TILES}).",
     )
     parser.add_argument(
         "--basic-config",
