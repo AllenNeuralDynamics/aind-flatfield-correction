@@ -20,7 +20,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 from matplotlib.image import imsave
@@ -61,6 +61,13 @@ from aind_flatfield_correction.core.basicpy.tiles import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Reads the fitting stack, with the signature of tiles.load_fit_stack:
+# (base_path, tile_names, pyramid_level, max_fit_planes) -> FitStack.
+# A caller can pass its own, for example one that preprocesses the
+# planes before the fit.  The stack it returns must be at pyramid_level
+# and hold values before darkfield subtraction, like load_fit_stack.
+StackLoader = Callable[[str, list[str], int | str, int], FitStack]
 
 METADATA_DIR = "metadata"
 
@@ -909,6 +916,24 @@ def _write_products(
     )
 
 
+def _qualified_name(obj: Any) -> str:
+    """
+    Name a function, or the class of a callable object, for the sidecar.
+
+    Parameters
+    ----------
+    obj : Any
+        A function or a callable object.
+
+    Returns
+    -------
+    str
+        ``module.qualname``.
+    """
+    named = obj if hasattr(obj, "__qualname__") else type(obj)
+    return f"{named.__module__}.{named.__qualname__}"
+
+
 def estimate_dataset(
     label: str,
     tile_names: list[str],
@@ -917,6 +942,7 @@ def estimate_dataset(
     output_folder: Path,
     basic_config: dict[str, Any],
     provenance: dict[str, Any],
+    stack_loader: StackLoader | None = None,
 ) -> dict[str, Any]:
     """
     Estimate and save one flatfield from a folder of tiles.
@@ -937,6 +963,9 @@ def estimate_dataset(
         BaSiC solver configuration for this run.
     provenance : dict
         Code, environment and argument provenance for this run.
+    stack_loader : StackLoader or None, optional
+        Reads the fitting stack. None uses
+        :func:`~aind_flatfield_correction.core.basicpy.tiles.load_fit_stack`.
 
     Returns
     -------
@@ -947,8 +976,9 @@ def estimate_dataset(
     logger.info("  %s (%d tiles)", label, len(tile_names))
     logger.info("%s", "=" * 60)
 
+    loader = stack_loader or load_fit_stack
     # Loads the data from the tiles
-    stack = load_fit_stack(
+    stack = loader(
         args.base_path, tile_names, args.pyramid_level, args.max_fit_planes
     )
     # Matches the darkfield with the dimension of the stack
@@ -1045,6 +1075,9 @@ def estimate_dataset(
         "planes_per_tile": int(stack.n_planes),
         "n_fit_images": int(fit_slices.shape[0]),
         "stack": summarize_stack(stack, fit_slices.shape[0], pedestal),
+        # Which function read the fitting stack, since a caller can
+        # supply one that preprocesses the planes.
+        "stack_loader": _qualified_name(loader),
         "pyramid_level": args.pyramid_level,
         "darkfield_image": args.darkfield_image,
         "darkfield_value": (

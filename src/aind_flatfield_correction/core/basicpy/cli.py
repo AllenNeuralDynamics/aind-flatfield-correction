@@ -66,6 +66,7 @@ from aind_flatfield_correction.core.basicpy.config import (
 from aind_flatfield_correction.core.basicpy.estimate import (
     METADATA_DIR,
     RUN_LOG_NAME,
+    StackLoader,
     estimate_dataset,
 )
 from aind_flatfield_correction.core.basicpy.fit import validate_basic_config
@@ -379,7 +380,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(
+    argv: list[str] | None = None,
+    stack_loader: StackLoader | None = None,
+) -> None:
     """
     Main function for BaSiC flatfield estimation.
 
@@ -387,6 +391,11 @@ def main(argv: list[str] | None = None) -> None:
     ----------
     argv : list of str, optional
         Command-line arguments to parse. If None, uses sys.argv.
+    stack_loader : StackLoader or None, optional
+        Reads the fitting stack instead of
+        :func:`~aind_flatfield_correction.core.basicpy.tiles.load_fit_stack`,
+        for a Python caller that preprocesses the planes before the fit.
+        None (the command line) reads the tiles as they are.
 
     Returns
     -------
@@ -436,6 +445,7 @@ def main(argv: list[str] | None = None) -> None:
             output_folder,
             basic_config,
             gather_provenance(args, started, utc_now()),
+            stack_loader=stack_loader,
         )
         logger.info(
             "Ending BaSiC flatfield estimation with outputs at: %s",
