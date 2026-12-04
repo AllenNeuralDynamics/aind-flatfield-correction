@@ -181,6 +181,83 @@ class TestMain(unittest.TestCase):
         self.assertIn("flatfield_ch_405.npy", written)
         self.assertIn("flatfield_ch_405.json", written)
 
+    def _main_with_loader(self, tmp, stack_loader=None):
+        """
+        Run main on the fake tiles, optionally with a stack loader.
+
+        Parameters
+        ----------
+        tmp : str
+            Output folder.
+        stack_loader : callable or None, optional
+            Passed to main.
+
+        Returns
+        -------
+        dict
+            The sidecar that was written.
+        """
+        with patch.object(cli, "list_tiles", return_value=TILE_NAMES):
+            with patch.object(tiles, "open_tile", side_effect=self._open_tile):
+                with patch.object(fit, "BaSiC", make_basic()):
+                    cli.main(
+                        [
+                            "/data/ch_405",
+                            "--skip-search",
+                            "--darkfield-value",
+                            "90",
+                            "--max-fit-planes",
+                            "8",
+                            "--pyramid-level",
+                            "2",
+                            "--output-folder",
+                            tmp,
+                        ],
+                        stack_loader=stack_loader,
+                    )
+        return json.loads((Path(tmp) / "flatfield_ch_405.json").read_text())
+
+    def test_a_supplied_stack_loader_reads_the_fitting_stack(self):
+        """The loader gets load_fit_stack's arguments; the sidecar names it."""
+        calls = []
+
+        def loader(base_path, tile_names, level, max_planes):
+            """Record the call, then read the stack the default way."""
+            calls.append((base_path, list(tile_names), level, max_planes))
+            return tiles.load_fit_stack(
+                base_path, tile_names, level, max_planes
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._main_with_loader(tmp, loader)
+        self.assertEqual(calls, [("/data/ch_405", TILE_NAMES, 2, 8)])
+        self.assertTrue(sidecar["stack_loader"].endswith(".loader"))
+
+    def test_a_callable_object_loader_is_named_by_its_class(self):
+        """An instance has no __qualname__, so its class names it."""
+
+        class Loader:
+            """Callable object standing in for a configured loader."""
+
+            def __call__(self, base_path, tile_names, level, max_planes):
+                """Read the stack the default way."""
+                return tiles.load_fit_stack(
+                    base_path, tile_names, level, max_planes
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._main_with_loader(tmp, Loader())
+        self.assertTrue(sidecar["stack_loader"].endswith(".Loader"))
+
+    def test_the_default_stack_loader_is_recorded(self):
+        """Without a loader the sidecar names tiles.load_fit_stack."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = self._main_with_loader(tmp)
+        self.assertEqual(
+            sidecar["stack_loader"],
+            "aind_flatfield_correction.core.basicpy.tiles.load_fit_stack",
+        )
+
     def test_rejects_the_plane_filter_with_the_per_z_method(self):
         """Dropping single planes would leave the per-Z groups uneven."""
         with tempfile.TemporaryDirectory() as tmp:
